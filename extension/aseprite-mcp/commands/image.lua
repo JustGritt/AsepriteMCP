@@ -52,31 +52,94 @@ return function(deps)
     return removed
   end
 
-  --- Resample an RGB image to w x h: an area average when shrinking, the
-  -- nearest pixel otherwise. Returns rows of {r, g, b, a}, alpha averaged with
-  -- colors weighted by it, so transparent pixels do not darken the edges.
-  local function resample(source, w, h)
+  local function toLinear(c)
+    c = c / 255
+    if c <= 0.04045 then return c / 12.92 end
+    return ((c + 0.055) / 1.055) ^ 2.4
+  end
+
+  --- sRGB to Oklab, where distance follows perceived color: a dark red then
+  -- snaps to the darker red of a palette, not to a brown nearer in RGB.
+  local function oklab(r, g, b)
+    r, g, b = toLinear(r), toLinear(g), toLinear(b)
+    local l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b) ^ (1 / 3)
+    local m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b) ^ (1 / 3)
+    local s = (0.0883024619 * r + 0.2817104205 * g + 0.6299728812 * b) ^ (1 / 3)
+    return 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+      1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+      0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+  end
+
+  --- A function from r, g, b to the index of the nearest of `colors`, cached.
+  local function snapper(colors)
+    local labs, cache = {}, {}
+    for i, c in ipairs(colors) do labs[i] = { oklab(c[1], c[2], c[3]) } end
+    return function(r, g, b)
+      local key = (r << 16) | (g << 8) | b
+      local best = cache[key]
+      if not best then
+        local L, A, B = oklab(r, g, b)
+        local bestDistance = math.huge
+        for i, c in ipairs(labs) do
+          local dl, da, db = c[1] - L, c[2] - A, c[3] - B
+          local distance = dl * dl + da * da + db * db
+          if distance < bestDistance then best, bestDistance = i, distance end
+        end
+        cache[key] = best
+      end
+      return best
+    end
+  end
+
+  --- Resample an RGB image to w x h. Returns rows of {r, g, b, a}.
+  -- Shrinking without a palette averages, alpha weighting the colors so
+  -- transparent pixels do not darken the edges. With one (`colors`, matched by
+  -- `nearest`), every source pixel is snapped first and the most common color
+  -- wins: averaging before snapping turned small features such as horns and
+  -- claws into an in-between color, and that snapped to the wrong one. Alpha
+  -- then becomes all or nothing. Growing takes the nearest pixel.
+  local function resample(source, w, h, nearest, colors)
     local sw, sh = source.width, source.height
     local out = {}
     if w <= sw and h <= sh then
       local sums = {}
-      for i = 1, w * h do sums[i] = { 0, 0, 0, 0, 0 } end
+      for i = 1, w * h do sums[i] = { 0, 0, 0, 0, 0, nearest and {} } end
       for it in source:pixels() do
         local tx = it.x * w // sw
         local ty = it.y * h // sh
         local bin = sums[ty * w + tx + 1]
         local value = it()
-        local a = pc.rgbaA(value)
-        bin[1] = bin[1] + pc.rgbaR(value) * a
-        bin[2] = bin[2] + pc.rgbaG(value) * a
-        bin[3] = bin[3] + pc.rgbaB(value) * a
+        local r, g, b, a = pc.rgbaR(value), pc.rgbaG(value), pc.rgbaB(value), pc.rgbaA(value)
+        if nearest then
+          if a > 0 then
+            local k = nearest(r, g, b)
+            bin[6][k] = (bin[6][k] or 0) + a
+          end
+        else
+          bin[1] = bin[1] + r * a
+          bin[2] = bin[2] + g * a
+          bin[3] = bin[3] + b * a
+        end
         bin[4] = bin[4] + a
         bin[5] = bin[5] + 1
       end
       for i = 1, w * h do
         local bin = sums[i]
         local alpha = bin[4]
-        if alpha == 0 then
+        if nearest then
+          if alpha / bin[5] < 128 then
+            out[i] = { 0, 0, 0, 0 }
+          else
+            -- In palette order, so a tie always goes the same way.
+            local top, most = 1, -1
+            for k = 1, #colors do
+              local votes = bin[6][k] or 0
+              if votes > most then top, most = k, votes end
+            end
+            local c = colors[top]
+            out[i] = { c[1], c[2], c[3], 255 }
+          end
+        elseif alpha == 0 then
           out[i] = { 0, 0, 0, 0 }
         else
           out[i] = {
@@ -87,12 +150,18 @@ return function(deps)
           }
         end
       end
-      return out, "area average"
+      return out, nearest and "majority vote" or "area average"
     end
     for ty = 0, h - 1 do
       for tx = 0, w - 1 do
         local value = source:getPixel(tx * sw // w, ty * sh // h)
-        out[ty * w + tx + 1] = { pc.rgbaR(value), pc.rgbaG(value), pc.rgbaB(value), pc.rgbaA(value) }
+        local r, g, b, a = pc.rgbaR(value), pc.rgbaG(value), pc.rgbaB(value), pc.rgbaA(value)
+        if nearest then
+          local c = colors[nearest(r, g, b)]
+          out[ty * w + tx + 1] = a < 128 and { 0, 0, 0, 0 } or { c[1], c[2], c[3], 255 }
+        else
+          out[ty * w + tx + 1] = { r, g, b, a }
+        end
       end
     end
     return out, "nearest"
@@ -160,32 +229,9 @@ return function(deps)
     end
     w, h = math.max(1, math.floor(w)), math.max(1, math.floor(h))
 
-    local pixels, method = resample(source, w, h)
-
-    local snapped = nil
-    if params.palette ~= nil then
-      local colors = snapColors(sprite, params.palette)
-      local cache = {}
-      for i, p in ipairs(pixels) do
-        if p[4] < 128 then
-          pixels[i] = { 0, 0, 0, 0 }
-        else
-          local key = (p[1] << 16) | (p[2] << 8) | p[3]
-          local best = cache[key]
-          if not best then
-            local bestDistance = math.huge
-            for _, c in ipairs(colors) do
-              local dr, dg, db = c[1] - p[1], c[2] - p[2], c[3] - p[3]
-              local distance = dr * dr + dg * dg + db * db
-              if distance < bestDistance then best, bestDistance = c, distance end
-            end
-            cache[key] = best
-          end
-          pixels[i] = { best[1], best[2], best[3], 255 }
-        end
-      end
-      snapped = #colors
-    end
+    local colors = params.palette ~= nil and snapColors(sprite, params.palette) or nil
+    local pixels, method = resample(source, w, h, colors and snapper(colors), colors)
+    local snapped = colors and #colors or nil
 
     -- Build the cel in the sprite's own color mode.
     local image = Image(w, h, sprite.colorMode)

@@ -191,7 +191,11 @@ not exist, and importing again replaces its cel on that frame.
   it afterwards.
 - **Scaling.** Shrinking averages every source pixel a target pixel covers
   (`method: "area average"`), since Aseprite's own resize samples a few pixels
-  and aliases badly from 1024 to 32. Growing repeats pixels (`"nearest"`).
+  and aliases badly from 1024 to 32. With `palette`, every source pixel is
+  snapped first and each target pixel takes the color most of its source pixels
+  snapped to (`"majority vote"`): averaging first blurred small features such as
+  horns and claws into an in-between color that snapped wrong. Growing repeats
+  pixels (`"nearest"`).
 - **`transparent`** removes a flat background before scaling: a hex color, or
   `"corner"` for the top-left pixel's color, matched within a small tolerance.
   Image generators usually output one; left in, it fills the canvas. Only the
@@ -200,7 +204,10 @@ not exist, and importing again replaces its cel on that frame.
   the art, such as between an arm and the body, stays too: clear it with
   `erase_pixels` or `fill`.
 - **`palette`** snaps every pixel to the nearest of the given hex colors, or of
-  the sprite's palette with `"sprite"`, and makes alpha all or nothing. Then
+  the sprite's palette with `"sprite"`, nearest by perceived color (Oklab), not
+  RGB, so a dark red goes to the palette's red rather than a brown; and makes
+  alpha all or nothing. Leave the outline color out of the list, or the
+  shading snaps to it. Then
   `get_region(layer="Reference")` reads it as a grid to trace or copy into
   `draw_rows`. Without it the guide keeps its averaged colors, often thousands.
 

@@ -1476,6 +1476,7 @@ print("=== import image ===")
 local SWATCH = {
   k = { 0, 0, 0, 255 }, w = { 255, 255, 255, 255 }, r = { 255, 0, 0, 255 },
   g = { 128, 128, 128, 255 }, h = { 255, 255, 255, 100 }, m = { 250, 4, 252, 255 },
+  d = { 110, 35, 40, 255 },
 }
 local function writeImage(name, rows)
   local active = app.sprite
@@ -1551,6 +1552,17 @@ test("image.import snaps to a palette for tracing", function()
   check(reply.distinctColors <= 2, "a grid get_region can read")
   local region = call("inspect.region", { x = 0, y = 0, width = 4, height = 1, layer = "Reference" })
   equals(region.rows[1]:sub(4, 4), ".", "transparent stays transparent")
+  sprite:close()
+end)
+
+test("image.import snaps before shrinking, by perceived color", function()
+  local path = writeImage("vote.png", { "kkdd", "kwdd" })
+  local sprite = newSprite(2, 1)
+  local reply = call("image.import", { path = path, palette = { "#000000", "#ffffff", "#404040" } })
+  equals(reply.method, "majority vote", "a palette votes")
+  equals(pixel(sprite, "Reference", 0, 0), 0, "three black pixels outvote a white one: no grey")
+  call("image.import", { path = path, palette = { "#9e2440", "#7e4c33" } })
+  equals(pixel(sprite, "Reference", 1, 0), 0x9e, "a dark red snaps to the red, not the brown nearer in RGB")
   sprite:close()
 end)
 
